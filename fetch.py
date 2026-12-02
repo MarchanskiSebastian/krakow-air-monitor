@@ -3,7 +3,10 @@
 Usage:
     python fetch.py              # fetch once
     python fetch.py --selfcheck  # fetch twice, assert no duplicates were added
+
+Set DISCORD_WEBHOOK_URL to get smog alerts on Discord.
 """
+import os
 import sqlite3
 import sys
 import time
@@ -12,6 +15,7 @@ from pathlib import Path
 
 import requests
 
+PM25_ALERT = 25.0  # ug/m3; alert when the latest PM2.5 at a station exceeds this
 DB_PATH = Path(__file__).parent / "data" / "air.db"
 GIOS = "https://api.gios.gov.pl/pjp-api/v1/rest"
 METEO = "https://api.open-meteo.com/v1/forecast"
@@ -38,6 +42,12 @@ CREATE TABLE IF NOT EXISTS weather (
     relative_humidity_2m REAL,  -- %
     pressure_msl         REAL,  -- hPa
     precipitation        REAL   -- mm
+);
+-- One row per station with an alert already sent; removed once PM2.5 drops back.
+CREATE TABLE IF NOT EXISTS alerts (
+    station_id INTEGER PRIMARY KEY,
+    timestamp  TEXT NOT NULL,  -- measurement that triggered the alert
+    value      REAL NOT NULL
 );
 """
 
@@ -120,7 +130,46 @@ def run():
         after = counts(db)
     print(f"fetched {len(m)} measurements, {len(w)} weather rows; "
           f"table rows {before} -> {after}")
+    try:
+        check_alerts()
+    except Exception as e:  # data is already saved; never fail the run over alerts
+        print(f"alerts failed: {e!r}", file=sys.stderr)
     return after
+
+
+def check_alerts():
+    """Send a Discord alert per station whose latest PM2.5 exceeds PM25_ALERT.
+
+    Runs after the data is committed. A failed send is logged and retried next run.
+    """
+    url = os.environ.get("DISCORD_WEBHOOK_URL")
+    if not url:
+        print("DISCORD_WEBHOOK_URL not set, skipping alerts")
+        return
+    with sqlite3.connect(DB_PATH) as db:
+        latest = db.execute("""
+            SELECT station_id, station_name, MAX(timestamp), value  -- SQLite: value comes from the MAX row
+            FROM measurements WHERE param = 'PM2.5' GROUP BY station_id
+        """).fetchall()
+        active = {r[0] for r in db.execute("SELECT station_id FROM alerts")}
+        for sid, name, ts, value in latest:
+            if value <= PM25_ALERT:
+                db.execute("DELETE FROM alerts WHERE station_id = ?", (sid,))
+                continue
+            if sid in active:
+                continue
+            msg = (f"Smog alert: {name}: PM2.5 = {value:.1f} µg/m³ at {ts} "
+                   f"(threshold {PM25_ALERT:g})")
+            try:
+                requests.post(url, json={"content": msg}, timeout=10).raise_for_status()
+            except requests.RequestException as e:
+                # Not recorded as sent, so the next run retries it. No str(e): it contains
+                # the webhook URL, which is a secret.
+                code = getattr(e.response, "status_code", "")
+                print(f"alert for {name} failed: {type(e).__name__} {code}", file=sys.stderr)
+                continue
+            db.execute("INSERT INTO alerts VALUES (?, ?, ?)", (sid, ts, value))
+            print(f"alert sent: {msg}")
 
 
 if __name__ == "__main__":
