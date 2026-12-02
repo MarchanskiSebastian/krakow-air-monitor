@@ -28,6 +28,8 @@ jobs:
       - run: pip install -r requirements.txt
 
       - run: python fetch.py
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}  # empty if unset: alerts skipped
 
       - name: Commit data/air.db if changed
         run: |
