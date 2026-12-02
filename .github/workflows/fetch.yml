@@ -2,7 +2,7 @@ name: hourly fetch
 
 on:
   schedule:
-    - cron: "0 * * * *"  # UTC; GitHub may delay or skip runs under load
+    - cron: "17 * * * *"  # UTC; off :00, where GitHub load most often delays or drops runs
   workflow_dispatch:
 
 permissions:
