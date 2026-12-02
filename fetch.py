@@ -43,12 +43,8 @@ CREATE TABLE IF NOT EXISTS weather (
     pressure_msl         REAL,  -- hPa
     precipitation        REAL   -- mm
 );
--- One row per station with an alert already sent; removed once PM2.5 drops back.
-CREATE TABLE IF NOT EXISTS alerts (
-    station_id INTEGER PRIMARY KEY,
-    timestamp  TEXT NOT NULL,  -- measurement that triggered the alert
-    value      REAL NOT NULL
-);
+-- Leftover from per-episode alert state (alerts now go out every run).
+DROP TABLE IF EXISTS alerts;
 """
 
 
@@ -140,7 +136,8 @@ def run():
 def check_alerts():
     """Send a Discord alert per station whose latest PM2.5 exceeds PM25_ALERT.
 
-    Runs after the data is committed. A failed send is logged and retried next run.
+    Sent on every run while above the threshold. Runs after the data is committed;
+    a failed send is only logged.
     """
     url = os.environ.get("DISCORD_WEBHOOK_URL")
     if not url:
@@ -148,28 +145,23 @@ def check_alerts():
         return
     with sqlite3.connect(DB_PATH) as db:
         latest = db.execute("""
-            SELECT station_id, station_name, MAX(timestamp), value  -- SQLite: value comes from the MAX row
+            SELECT station_name, MAX(timestamp), value  -- SQLite: value comes from the MAX row
             FROM measurements WHERE param = 'PM2.5' GROUP BY station_id
         """).fetchall()
-        active = {r[0] for r in db.execute("SELECT station_id FROM alerts")}
-        for sid, name, ts, value in latest:
-            if value <= PM25_ALERT:
-                db.execute("DELETE FROM alerts WHERE station_id = ?", (sid,))
-                continue
-            if sid in active:
-                continue
-            msg = (f"Smog alert: {name}: PM2.5 = {value:.1f} µg/m³ at {ts} "
-                   f"(threshold {PM25_ALERT:g})")
-            try:
-                requests.post(url, json={"content": msg}, timeout=10).raise_for_status()
-            except requests.RequestException as e:
-                # Not recorded as sent, so the next run retries it. No str(e): it contains
-                # the webhook URL, which is a secret.
-                code = getattr(e.response, "status_code", "")
-                print(f"alert for {name} failed: {type(e).__name__} {code}", file=sys.stderr)
-                continue
-            db.execute("INSERT INTO alerts VALUES (?, ?, ?)", (sid, ts, value))
-            print(f"alert sent: {msg}")
+    # ponytail: a station that stops reporting keeps alerting on its last value; skip stale timestamps if that happens
+    for name, ts, value in latest:
+        if value <= PM25_ALERT:
+            continue
+        msg = (f"Smog alert: {name}: PM2.5 = {value:.1f} µg/m³ at {ts} "
+               f"(threshold {PM25_ALERT:g})")
+        try:
+            requests.post(url, json={"content": msg}, timeout=10).raise_for_status()
+        except requests.RequestException as e:
+            # No str(e): it contains the webhook URL, which is a secret.
+            code = getattr(e.response, "status_code", "")
+            print(f"alert for {name} failed: {type(e).__name__} {code}", file=sys.stderr)
+            continue
+        print(f"alert sent: {msg}")
 
 
 if __name__ == "__main__":
