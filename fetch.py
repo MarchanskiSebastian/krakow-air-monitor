@@ -16,6 +16,7 @@ from pathlib import Path
 import requests
 
 PM25_ALERT = 25.0  # ug/m3; alert when the latest PM2.5 at a station exceeds this
+STALE_HOURS = 3  # ignore readings older than this when alerting
 DB_PATH = Path(__file__).parent / "data" / "air.db"
 GIOS = "https://api.gios.gov.pl/pjp-api/v1/rest"
 METEO = "https://api.open-meteo.com/v1/forecast"
@@ -99,16 +100,16 @@ def fetch_weather():
                             "timezone": "Europe/Warsaw", "past_days": 2, "forecast_days": 1})
     h = resp["hourly"]
     # Warsaw local "now" from the API's own offset: independent of the host clock's timezone.
-    now = (datetime.now(timezone.utc) + timedelta(seconds=resp["utc_offset_seconds"])).strftime("%Y-%m-%dT%H:%M")
+    now = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=resp["utc_offset_seconds"])
     rows = []
     for i, t in enumerate(h["time"]):
-        if t > now:
+        if t > now.strftime("%Y-%m-%dT%H:%M"):
             break  # forecast hours would be frozen by INSERT OR IGNORE; keep observed only
         values = [h[v][i] for v in WEATHER_VARS]
         if all(v is None for v in values):
             continue
         rows.append((t.replace("T", " ") + ":00", *values))
-    return rows
+    return rows, now
 
 
 def counts(db):
@@ -117,7 +118,7 @@ def counts(db):
 
 def run():
     DB_PATH.parent.mkdir(exist_ok=True)
-    m, w = fetch_measurements(), fetch_weather()
+    m, (w, now) = fetch_measurements(), fetch_weather()
     with sqlite3.connect(DB_PATH) as db:
         db.executescript(SCHEMA)
         before = counts(db)
@@ -127,28 +128,29 @@ def run():
     print(f"fetched {len(m)} measurements, {len(w)} weather rows; "
           f"table rows {before} -> {after}")
     try:
-        check_alerts()
+        check_alerts(now)
     except Exception as e:  # data is already saved; never fail the run over alerts
         print(f"alerts failed: {e!r}", file=sys.stderr)
     return after
 
 
-def check_alerts():
+def check_alerts(now):
     """Send a Discord alert per station whose latest PM2.5 exceeds PM25_ALERT.
 
     Sent on every run while above the threshold. Runs after the data is committed;
-    a failed send is only logged.
+    a failed send is only logged. `now` is naive Warsaw local time, like the timestamps.
     """
     url = os.environ.get("DISCORD_WEBHOOK_URL")
     if not url:
         print("DISCORD_WEBHOOK_URL not set, skipping alerts")
         return
+    # Only recent readings: a station that stopped reporting must not alert forever.
+    cutoff = (now - timedelta(hours=STALE_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
     with sqlite3.connect(DB_PATH) as db:
         latest = db.execute("""
             SELECT station_name, MAX(timestamp), value  -- SQLite: value comes from the MAX row
-            FROM measurements WHERE param = 'PM2.5' GROUP BY station_id
-        """).fetchall()
-    # ponytail: a station that stops reporting keeps alerting on its last value; skip stale timestamps if that happens
+            FROM measurements WHERE param = 'PM2.5' AND timestamp >= ? GROUP BY station_id
+        """, (cutoff,)).fetchall()
     for name, ts, value in latest:
         if value <= PM25_ALERT:
             continue
